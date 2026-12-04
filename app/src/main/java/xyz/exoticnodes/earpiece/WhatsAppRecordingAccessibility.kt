@@ -1,44 +1,56 @@
 package xyz.exoticnodes.earpiece
 
 import android.accessibilityservice.AccessibilityService
+import android.os.Handler
+import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
 /**
- * Detects WhatsApp voice-note recording UI and always restores routing when
- * the user leaves WhatsApp. Incoming voice-note playback does not pause routing.
+ * Detects WhatsApp voice-note recording without reacting to unrelated
+ * accessibility events or transient UI updates.
  */
 class WhatsAppRecordingAccessibility : AccessibilityService() {
     private var recording = false
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val delayedResume = Runnable {
+        setRecording(false)
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
         val packageName = event.packageName?.toString()
         if (packageName != WHATSAPP_PACKAGE) {
-            // Critical recovery path: WhatsApp may close or lose focus before
-            // its recording controls emit a final content-changed event.
-            if (recording) setRecording(false)
+            // Only a real window/app switch means the user left WhatsApp.
+            // Ignore notifications, overlays and unrelated content events.
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && recording) {
+                handler.removeCallbacks(delayedResume)
+                setRecording(false)
+            }
             return
         }
 
-        val root = rootInActiveWindow
-        if (root == null) {
-            // Do not assume recording ended from a transient missing window.
-            return
-        }
-
+        val root = rootInActiveWindow ?: return
         val labels = ArrayList<String>()
         collectText(root, labels)
         val text = labels.joinToString(" ").lowercase()
 
-        // Use only recording-specific controls. Generic "recording audio"
-        // labels can appear elsewhere and incorrectly leave routing paused.
         val nowRecording = text.contains("slide to cancel") ||
             text.contains("release to send") ||
             text.contains("recording voice message")
 
-        if (nowRecording != recording) setRecording(nowRecording)
+        if (nowRecording) {
+            // Positive recording evidence is immediate.
+            handler.removeCallbacks(delayedResume)
+            setRecording(true)
+        } else if (recording) {
+            // WhatsApp emits intermediate UI updates while recording. Require
+            // the recording controls to remain absent before resuming routing.
+            handler.removeCallbacks(delayedResume)
+            handler.postDelayed(delayedResume, RECORDING_END_DEBOUNCE_MS)
+        }
     }
 
     private fun setRecording(active: Boolean) {
@@ -62,10 +74,17 @@ class WhatsAppRecordingAccessibility : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        handler.removeCallbacks(delayedResume)
         setRecording(false)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
     }
 
     companion object {
         private const val WHATSAPP_PACKAGE = "com.whatsapp"
+        private const val RECORDING_END_DEBOUNCE_MS = 1200L
     }
 }
