@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Earpiece</string>
+    <string name="accessibility_description">Detects only WhatsApp voice-message recording controls so audio routing can be paused while recording.</string>
+</resources>
