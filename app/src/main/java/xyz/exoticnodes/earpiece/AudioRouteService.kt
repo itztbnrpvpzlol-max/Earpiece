@@ -369,7 +369,11 @@ class AudioRouteService : Service() {
                 return
             }
 
-            track.setVolume(0f)
+            // Keep client volume non-zero so Android 15 counts this VOICE_COMMUNICATION
+            // player as active. AudioPlaybackConfiguration excludes players muted by
+            // client volume from communication-mode activity checks. The PCM buffer
+            // written below contains only zero samples, so playback remains silent.
+            track.setVolume(1f)
             track.play()
             keepAliveTrack = track
             val worker = Thread({
