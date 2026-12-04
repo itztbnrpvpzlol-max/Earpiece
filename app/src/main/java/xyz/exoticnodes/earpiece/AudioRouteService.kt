@@ -36,14 +36,7 @@ class AudioRouteService : Service() {
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL, "Earpiece routing", NotificationManager.IMPORTANCE_LOW)
         )
-        val notification = Notification.Builder(this, CHANNEL)
-            .setContentTitle("Earpiece is active")
-            .setContentText("Keeping media audio routed to the earpiece where Android allows")
-            .setSmallIcon(android.R.drawable.ic_lock_silent_mode)
-            .setCategory(Notification.CATEGORY_SERVICE)
-            .setOngoing(true)
-            .build()
-        startForeground(1, notification)
+        startForeground(NOTIFICATION_ID, buildNotification())
         handler.postDelayed(routeCheck, ROUTE_RECHECK_MS)
     }
 
@@ -117,11 +110,28 @@ class AudioRouteService : Service() {
             it.setReferenceCounted(false)
             it.acquire()
         }
+        updateNotification()
     }
 
     private fun releaseWakeLock() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        updateNotification()
+    }
+
+    private fun buildNotification(): Notification {
+        val wakeHeld = wakeLock?.isHeld == true
+        return Notification.Builder(this, CHANNEL)
+            .setContentTitle(if (wakeHeld) "Earpiece is active • Wake lock held" else "Earpiece is active")
+            .setContentText(if (wakeHeld) "Partial wake lock is keeping the CPU awake" else "Wake lock is off")
+            .setSmallIcon(android.R.drawable.ic_lock_silent_mode)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun updateNotification() {
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
     }
 
     override fun onDestroy() {
@@ -133,6 +143,7 @@ class AudioRouteService : Service() {
 
     companion object {
         private const val ROUTE_RECHECK_MS = 1500L
+        private const val NOTIFICATION_ID = 1
         const val CHANNEL = "earpiece_route"
         const val ACTION_STOP = "xyz.exoticnodes.earpiece.STOP"
         const val ACTION_RECORDING = "xyz.exoticnodes.earpiece.RECORDING"
