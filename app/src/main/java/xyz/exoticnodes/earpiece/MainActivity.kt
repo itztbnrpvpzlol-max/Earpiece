@@ -1,6 +1,7 @@
 package xyz.exoticnodes.earpiece
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -22,7 +23,7 @@ class MainActivity : Activity() {
         })
         layout.addView(Button(this).apply {
             text = "Enable earpiece"
-            setOnClickListener { AudioRouteService.start(this@MainActivity) }
+            setOnClickListener { showWakeLockPrompt() }
         })
         layout.addView(Button(this).apply {
             text = "Stop routing"
@@ -46,13 +47,27 @@ class MainActivity : Activity() {
             setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         })
         layout.addView(Button(this).apply {
-            text = "Enable wake lock"
-            setOnClickListener { AudioRouteService.start(this@MainActivity, AudioRouteService.ACTION_WAKE_ON) }
+            text = "Acquire wake lock"
+            setOnClickListener { showWakeLockPrompt() }
         })
         layout.addView(Button(this).apply {
             text = "Disable wake lock"
             setOnClickListener { AudioRouteService.start(this@MainActivity, AudioRouteService.ACTION_WAKE_OFF) }
         })
         setContentView(layout)
+    }
+
+    private fun showWakeLockPrompt() {
+        AlertDialog.Builder(this)
+            .setTitle("Keep Earpiece running?")
+            .setMessage("Acquire a partial wake lock, like Termux, to keep the CPU awake while the screen is off. This can use more battery. You can release it at any time.")
+            .setPositiveButton("Enable & acquire") { _, _ ->
+                AudioRouteService.start(this, AudioRouteService.ACTION_WAKE_ON)
+            }
+            .setNegativeButton("Enable without") { _, _ ->
+                AudioRouteService.start(this)
+            }
+            .setNeutralButton("Cancel", null)
+            .show()
     }
 }
