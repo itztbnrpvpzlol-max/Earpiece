@@ -37,6 +37,28 @@ class AudioRouteService : Service() {
     private val repairRoute = Runnable {
         if (routeActive && !pausedForRecording) applyRoute()
     }
+    // AudioTrack can remain in PLAYSTATE_PLAYING after its writer thread dies.
+    // In that state Android may drain the silent buffer and the communication
+    // requester can become inactive even though a superficial state check passes.
+    private val keepAliveWatchdog = object : Runnable {
+        override fun run() {
+            if (!routeActive || pausedForRecording) return
+            val trackPlaying = keepAliveTrack?.playState == AudioTrack.PLAYSTATE_PLAYING
+            val writerAlive = keepAliveThread?.isAlive == true
+            if (!trackPlaying || !writerAlive) {
+                Log.w(TAG, "Keepalive unhealthy: trackPlaying=$trackPlaying writerAlive=$writerAlive; restarting")
+                startCommunicationKeepAlive()
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                audio.mode == AudioManager.MODE_IN_COMMUNICATION &&
+                audio.communicationDevice?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            ) {
+                scheduleRouteRepair("watchdog detected lost communication route")
+            }
+            logAudioState("periodic watchdog")
+            handler.postDelayed(this, KEEPALIVE_WATCHDOG_MS)
+        }
+    }
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = scheduleRouteRepair("outputs added")
@@ -162,6 +184,8 @@ class AudioRouteService : Service() {
                 audio.isSpeakerphoneOn = false
             }
             startCommunicationKeepAlive()
+            handler.removeCallbacks(keepAliveWatchdog)
+            handler.postDelayed(keepAliveWatchdog, KEEPALIVE_WATCHDOG_MS)
             scheduleVerification("route applied")
         } catch (error: Exception) {
             Log.e(TAG, "Failed to apply earpiece route", error)
@@ -175,6 +199,7 @@ class AudioRouteService : Service() {
         if (!routeActive || pausedForRecording) return
         pausedForRecording = true
         handler.removeCallbacks(repairRoute)
+        handler.removeCallbacks(keepAliveWatchdog)
         stopCommunicationKeepAlive()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audio.clearCommunicationDevice()
@@ -266,7 +291,8 @@ class AudioRouteService : Service() {
      */
     private fun startCommunicationKeepAlive() {
         if (keepAliveTrack?.state == AudioTrack.STATE_INITIALIZED &&
-            keepAliveTrack?.playState == AudioTrack.PLAYSTATE_PLAYING
+            keepAliveTrack?.playState == AudioTrack.PLAYSTATE_PLAYING &&
+            keepAliveThread?.isAlive == true
         ) return
 
         stopCommunicationKeepAlive()
@@ -414,6 +440,7 @@ class AudioRouteService : Service() {
         private const val KEY_WAKE_LOCK_ENABLED = "wake_lock_enabled"
         private const val ROUTE_REPAIR_DELAY_MS = 350L
         private const val VERIFY_DELAY_MS = 700L
+        private const val KEEPALIVE_WATCHDOG_MS = 1500L
         private const val NOTIFICATION_ID = 1
         const val CHANNEL = "earpiece_route"
         const val ACTION_STOP = "xyz.exoticnodes.earpiece.STOP"
