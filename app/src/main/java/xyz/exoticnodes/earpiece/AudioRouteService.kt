@@ -171,7 +171,7 @@ class AudioRouteService : Service() {
 
     @Suppress("DEPRECATION")
     private fun pauseForVoiceRecording() {
-        if (pausedForRecording) return
+        if (!routeActive || pausedForRecording) return
         pausedForRecording = true
         handler.removeCallbacks(repairRoute)
         stopCommunicationKeepAlive()
@@ -183,7 +183,9 @@ class AudioRouteService : Service() {
     }
 
     private fun resumeRoute() {
-        if (!pausedForRecording) return
+        // Accessibility can restart independently of this service. Restore the
+        // persisted routing request even when this process never saw RECORDING.
+        if (!prefs().getBoolean(KEY_ROUTE_ACTIVE, false)) return
         pausedForRecording = false
         routeActive = true
         applyRoute()
@@ -195,11 +197,12 @@ class AudioRouteService : Service() {
         handler.removeCallbacksAndMessages(null)
         stopCommunicationKeepAlive()
         if (capturedOriginalRoute) {
-            // Do not overwrite a call or another app's newer audio-mode request.
+            // Clear only this app's communication-device request. Restore the
+            // global mode only if it is still the mode this service requested.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audio.clearCommunicationDevice()
+            }
             if (audio.mode == AudioManager.MODE_IN_COMMUNICATION) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    audio.clearCommunicationDevice()
-                }
                 audio.isSpeakerphoneOn = originalSpeakerphone
                 audio.mode = originalMode
             }
