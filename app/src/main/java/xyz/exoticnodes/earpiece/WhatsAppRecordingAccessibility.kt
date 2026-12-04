@@ -7,33 +7,45 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
 /**
- * Pauses routing only while WhatsApp voice recording controls are visible.
- * Window overlays and accessibility interruptions are not treated as proof
- * that recording has ended.
+ * Uses window-state events to track the foreground app.
+ * Content events from background WhatsApp processes are ignored.
  */
 class WhatsAppRecordingAccessibility : AccessibilityService() {
     private var recording = false
+    private var foregroundPackage: String? = null
     private val handler = Handler(Looper.getMainLooper())
 
     private val delayedResume = Runnable { setRecording(false) }
-    private val delayedLeaveResume = Runnable { setRecording(false) }
+    private val delayedLeaveResume = Runnable {
+        if (foregroundPackage != WHATSAPP_PACKAGE) setRecording(false)
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
-        val packageName = event.packageName?.toString()
-        if (packageName != WHATSAPP_PACKAGE) {
-            // A window event can be a permission dialog, keyboard, shade or
-            // system overlay. Delay recovery and cancel it if WhatsApp returns.
-            if (recording && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                handler.removeCallbacks(delayedLeaveResume)
-                handler.postDelayed(delayedLeaveResume, LEAVE_APP_DEBOUNCE_MS)
+        // Only window-state changes are allowed to change which app we
+        // consider foreground. Background content/click events must never
+        // switch the audio route.
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            foregroundPackage = event.packageName?.toString()
+            if (foregroundPackage != WHATSAPP_PACKAGE) {
+                if (recording) {
+                    handler.removeCallbacks(delayedLeaveResume)
+                    handler.postDelayed(delayedLeaveResume, LEAVE_APP_DEBOUNCE_MS)
+                }
+                return
             }
-            return
+            handler.removeCallbacks(delayedLeaveResume)
         }
 
-        handler.removeCallbacks(delayedLeaveResume)
+        // Ignore every WhatsApp content event unless a WhatsApp window was
+        // most recently reported as the foreground application.
+        if (foregroundPackage != WHATSAPP_PACKAGE) return
+        if (event.packageName?.toString() != WHATSAPP_PACKAGE) return
+
         val root = rootInActiveWindow ?: return
+        if (root.packageName?.toString() != WHATSAPP_PACKAGE) return
+
         val labels = ArrayList<String>()
         collectText(root, labels)
         val text = labels.joinToString(" ").lowercase()
@@ -72,8 +84,7 @@ class WhatsAppRecordingAccessibility : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // Interruption does not mean a voice recording ended. Changing audio
-        // route here caused false resume commands and route flapping.
+        // An accessibility interruption is not proof that recording ended.
     }
 
     override fun onDestroy() {
