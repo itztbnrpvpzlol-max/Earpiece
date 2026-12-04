@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
@@ -18,6 +19,7 @@ class AudioRouteService : Service() {
     private var originalMode = AudioManager.MODE_NORMAL
     private var originalSpeakerphone = false
     private var capturedOriginalRoute = false
+    private var communicationRouteRequested = false
 
     override fun onCreate() {
         super.onCreate()
@@ -57,18 +59,34 @@ class AudioRouteService : Service() {
             originalSpeakerphone = audio.isSpeakerphoneOn
             capturedOriginalRoute = true
         }
-        // Apply only on explicit start/resume. Do not continuously fight
-        // Android or other apps for global audio-mode ownership.
+
         if (audio.mode != AudioManager.MODE_IN_COMMUNICATION) {
             audio.mode = AudioManager.MODE_IN_COMMUNICATION
         }
-        if (audio.isSpeakerphoneOn) audio.isSpeakerphoneOn = false
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Android 12+ provides an explicit communication-device route.
+            // Prefer the built-in earpiece instead of relying only on the
+            // deprecated speakerphone toggle.
+            val earpiece = audio.availableCommunicationDevices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            }
+            if (earpiece != null) {
+                communicationRouteRequested = audio.setCommunicationDevice(earpiece)
+            }
+        } else {
+            if (audio.isSpeakerphoneOn) audio.isSpeakerphoneOn = false
+        }
     }
 
     @Suppress("DEPRECATION")
     private fun pauseForVoiceRecording() {
         if (pausedForRecording) return
         pausedForRecording = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && communicationRouteRequested) {
+            audio.clearCommunicationDevice()
+            communicationRouteRequested = false
+        }
         audio.isSpeakerphoneOn = true
         audio.mode = AudioManager.MODE_NORMAL
     }
@@ -81,6 +99,10 @@ class AudioRouteService : Service() {
 
     @Suppress("DEPRECATION")
     private fun releaseRoute() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && communicationRouteRequested) {
+            audio.clearCommunicationDevice()
+            communicationRouteRequested = false
+        }
         if (capturedOriginalRoute) {
             audio.isSpeakerphoneOn = originalSpeakerphone
             audio.mode = originalMode
