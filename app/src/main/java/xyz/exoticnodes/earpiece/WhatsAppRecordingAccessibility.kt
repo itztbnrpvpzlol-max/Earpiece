@@ -5,38 +5,67 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
 /**
- * Watches only WhatsApp's visible accessibility text for voice-note recording UI.
- * Playback controls and ordinary chat screens do not trigger a pause.
+ * Detects WhatsApp voice-note recording UI and always restores routing when
+ * the user leaves WhatsApp. Incoming voice-note playback does not pause routing.
  */
 class WhatsAppRecordingAccessibility : AccessibilityService() {
     private var recording = false
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || event.packageName?.toString() != "com.whatsapp") return
-        val root = rootInActiveWindow ?: return
+        if (event == null) return
+
+        val packageName = event.packageName?.toString()
+        if (packageName != WHATSAPP_PACKAGE) {
+            // Critical recovery path: WhatsApp may close or lose focus before
+            // its recording controls emit a final content-changed event.
+            if (recording) setRecording(false)
+            return
+        }
+
+        val root = rootInActiveWindow
+        if (root == null) {
+            // Do not assume recording ended from a transient missing window.
+            return
+        }
+
         val labels = ArrayList<String>()
         collectText(root, labels)
         val text = labels.joinToString(" ").lowercase()
-        // WhatsApp's recording UI exposes recording/cancel/send affordances on many versions.
-        val nowRecording = listOf("slide to cancel", "release to send", "recording audio", "recording voice message")
-            .any { text.contains(it) }
-        if (nowRecording != recording) {
-            recording = nowRecording
-            AudioRouteService.start(this, if (recording) AudioRouteService.ACTION_RECORDING else AudioRouteService.ACTION_RESUME)
-        }
+
+        // Use only recording-specific controls. Generic "recording audio"
+        // labels can appear elsewhere and incorrectly leave routing paused.
+        val nowRecording = text.contains("slide to cancel") ||
+            text.contains("release to send") ||
+            text.contains("recording voice message")
+
+        if (nowRecording != recording) setRecording(nowRecording)
+    }
+
+    private fun setRecording(active: Boolean) {
+        if (recording == active) return
+        recording = active
+        AudioRouteService.start(
+            this,
+            if (active) AudioRouteService.ACTION_RECORDING else AudioRouteService.ACTION_RESUME
+        )
     }
 
     private fun collectText(node: AccessibilityNodeInfo, out: MutableList<String>) {
         node.text?.toString()?.let(out::add)
         node.contentDescription?.toString()?.let(out::add)
-        for (i in 0 until node.childCount) node.getChild(i)?.let { child ->
-            collectText(child, out)
-            child.recycle()
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { child ->
+                collectText(child, out)
+                child.recycle()
+            }
         }
     }
 
     override fun onInterrupt() {
-        if (recording) AudioRouteService.start(this, AudioRouteService.ACTION_RESUME)
-        recording = false
+        setRecording(false)
+    }
+
+    companion object {
+        private const val WHATSAPP_PACKAGE = "com.whatsapp"
     }
 }
