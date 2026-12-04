@@ -43,8 +43,14 @@ class WhatsAppRecordingAccessibility : AccessibilityService() {
         if (foregroundPackage != WHATSAPP_PACKAGE) return
         if (event.packageName?.toString() != WHATSAPP_PACKAGE) return
 
-        val root = rootInActiveWindow ?: return
-        if (root.packageName?.toString() != WHATSAPP_PACKAGE) return
+        val root = rootInActiveWindow
+        if (root == null || root.packageName?.toString() != WHATSAPP_PACKAGE) {
+            if (recording) {
+                handler.removeCallbacks(delayedResume)
+                handler.postDelayed(delayedResume, RECORDING_END_DEBOUNCE_MS)
+            }
+            return
+        }
 
         val labels = ArrayList<String>()
         collectText(root, labels)
@@ -84,11 +90,20 @@ class WhatsAppRecordingAccessibility : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // An accessibility interruption is not proof that recording ended.
+        // Do not leave the route paused indefinitely if Android interrupts
+        // accessibility delivery while WhatsApp is changing windows.
+        if (recording) {
+            handler.removeCallbacks(delayedResume)
+            handler.postDelayed(delayedResume, RECORDING_END_DEBOUNCE_MS)
+        }
     }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        if (recording) {
+            recording = false
+            AudioRouteService.start(this, AudioRouteService.ACTION_RESUME)
+        }
         super.onDestroy()
     }
 
