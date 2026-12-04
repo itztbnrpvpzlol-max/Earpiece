@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -37,7 +38,7 @@ class AudioRouteService : Service() {
         if (routeActive && !pausedForRecording) applyRoute()
     }
 
-    private val audioDeviceCallback = object : AudioManager.AudioDeviceCallback() {
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = scheduleRouteRepair("outputs added")
         override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) = scheduleRouteRepair("outputs removed")
     }
