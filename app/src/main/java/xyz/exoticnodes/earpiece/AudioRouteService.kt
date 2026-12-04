@@ -90,7 +90,8 @@ class AudioRouteService : Service() {
     }
 
     private fun resumeRoute() {
-        if (!pausedForRecording) return
+        // Treat RESUME as an explicit recovery command even if service state
+        // was recreated while accessibility still believed recording was active.
         pausedForRecording = false
         applyRoute()
     }
