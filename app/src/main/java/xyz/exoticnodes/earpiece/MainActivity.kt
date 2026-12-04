@@ -26,6 +26,19 @@ class MainActivity : Activity() {
             setOnClickListener { showWakeLockPrompt() }
         })
         layout.addView(Button(this).apply {
+            text = "Copy diagnostics"
+            setOnClickListener {
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(
+                    android.content.ClipData.newPlainText("Earpiece diagnostics", DiagnosticLog.snapshot())
+                )
+                AlertDialog.Builder(this@MainActivity)
+                    .setMessage("Diagnostics copied. Reproduce the audio dropout first, then tap this button and paste the log here.")
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        })
+        layout.addView(Button(this).apply {
             text = "Stop routing"
             setOnClickListener { AudioRouteService.start(this@MainActivity, AudioRouteService.ACTION_STOP) }
         })
