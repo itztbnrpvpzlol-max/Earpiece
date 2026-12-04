@@ -71,6 +71,7 @@ class AudioRouteService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                prefs().edit().putBoolean(KEY_ROUTE_ACTIVE, false).putBoolean(KEY_WAKE_LOCK_ENABLED, false).apply()
                 releaseRoute()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -79,13 +80,32 @@ class AudioRouteService : Service() {
             ACTION_RECORDING -> pauseForVoiceRecording()
             ACTION_RESUME -> resumeRoute()
             ACTION_WAKE_ON -> {
-                acquireWakeLock()
+                prefs().edit()
+                    .putBoolean(KEY_ROUTE_ACTIVE, true)
+                    .putBoolean(KEY_WAKE_LOCK_ENABLED, true)
+                    .apply()
                 routeActive = true
+                acquireWakeLock()
                 applyRoute()
             }
-            ACTION_WAKE_OFF -> releaseWakeLock()
+            ACTION_WAKE_OFF -> {
+                prefs().edit().putBoolean(KEY_WAKE_LOCK_ENABLED, false).apply()
+                releaseWakeLock()
+            }
+            null -> {
+                // START_STICKY restarts the service with a null Intent after process death.
+                routeActive = prefs().getBoolean(KEY_ROUTE_ACTIVE, false)
+                if (routeActive) {
+                    if (prefs().getBoolean(KEY_WAKE_LOCK_ENABLED, false)) acquireWakeLock()
+                    applyRoute()
+                } else {
+                    stopSelf(startId)
+                }
+            }
             else -> {
+                prefs().edit().putBoolean(KEY_ROUTE_ACTIVE, true).apply()
                 routeActive = true
+                if (prefs().getBoolean(KEY_WAKE_LOCK_ENABLED, false)) acquireWakeLock()
                 applyRoute()
             }
         }
@@ -168,12 +188,26 @@ class AudioRouteService : Service() {
         releaseWakeLock()
     }
 
+    private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Earpiece::RouteLock").also {
-            it.setReferenceCounted(false)
-            it.acquire()
+        if (wakeLock?.isHeld == true) {
+            updateNotification()
+            return
+        }
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "xyz.exoticnodes.earpiece::AudioRoute"
+            ).apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            Log.i(TAG, "PARTIAL_WAKE_LOCK acquired; held=${wakeLock?.isHeld}")
+        } catch (error: Exception) {
+            wakeLock = null
+            Log.e(TAG, "Could not acquire PARTIAL_WAKE_LOCK", error)
         }
         updateNotification()
     }
@@ -181,6 +215,7 @@ class AudioRouteService : Service() {
     private fun releaseWakeLock() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        Log.i(TAG, "PARTIAL_WAKE_LOCK released")
         updateNotification()
     }
 
@@ -212,6 +247,9 @@ class AudioRouteService : Service() {
 
     companion object {
         private const val TAG = "EarpieceRoute"
+        private const val PREFS_NAME = "earpiece"
+        private const val KEY_ROUTE_ACTIVE = "route_active"
+        private const val KEY_WAKE_LOCK_ENABLED = "wake_lock_enabled"
         private const val ROUTE_REPAIR_DELAY_MS = 350L
         private const val NOTIFICATION_ID = 1
         const val CHANNEL = "earpiece_route"
