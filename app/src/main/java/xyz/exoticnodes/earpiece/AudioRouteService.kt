@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
@@ -30,8 +31,14 @@ class AudioRouteService : Service() {
         if (routeActive && !pausedForRecording) applyRoute()
     }
 
+    private val audioDeviceCallback = object : AudioManager.AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = scheduleVerification("outputs added")
+        override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) = scheduleVerification("outputs removed")
+    }
+
     private val modeListener = AudioManager.OnModeChangedListener { mode ->
         Log.i(TAG, "Audio mode changed: $mode")
+        scheduleVerification("mode changed")
         // Another app or the system took audio-mode ownership. Repair only
         // when the mode falls back to NORMAL; never steal an active phone or
         // VoIP call from its owning application.
@@ -44,6 +51,7 @@ class AudioRouteService : Service() {
     private val communicationDeviceListener =
         AudioManager.OnCommunicationDeviceChangedListener { device ->
             Log.i(TAG, "Communication device changed: ${device?.type ?: "none"}")
+            scheduleVerification("communication device changed")
             if (routeActive && !pausedForRecording &&
                 audio.mode == AudioManager.MODE_IN_COMMUNICATION &&
                 device?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
@@ -61,6 +69,7 @@ class AudioRouteService : Service() {
             NotificationChannel(CHANNEL, "Earpiece routing", NotificationManager.IMPORTANCE_LOW)
         )
         startForeground(NOTIFICATION_ID, buildNotification())
+        audio.registerAudioDeviceCallback(audioDeviceCallback, handler)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audio.addOnModeChangedListener(mainExecutor, modeListener)
@@ -133,16 +142,19 @@ class AudioRouteService : Service() {
                 }
                 if (earpiece == null) {
                     Log.e(TAG, "Built-in earpiece is not listed as a communication output")
+                    logAudioState("earpiece unavailable")
                     return
                 }
                 val current = audio.communicationDevice
                 if (current?.id != earpiece.id) {
                     val accepted = audio.setCommunicationDevice(earpiece)
                     Log.i(TAG, "Earpiece route request accepted=$accepted id=${earpiece.id}")
+                    if (!accepted) Log.e(TAG, "Android rejected earpiece route request")
                 }
             } else if (audio.isSpeakerphoneOn) {
                 audio.isSpeakerphoneOn = false
             }
+            scheduleVerification("route applied")
         } catch (error: Exception) {
             Log.e(TAG, "Failed to apply earpiece route", error)
         } finally {
@@ -173,6 +185,7 @@ class AudioRouteService : Service() {
     private fun releaseRoute() {
         routeActive = false
         handler.removeCallbacksAndMessages(null)
+        audio.unregisterAudioDeviceCallback(audioDeviceCallback)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audio.clearCommunicationDevice()
         }
@@ -186,6 +199,38 @@ class AudioRouteService : Service() {
         }
         pausedForRecording = false
         releaseWakeLock()
+    }
+
+    private fun scheduleVerification(reason: String) {
+        handler.removeCallbacks(verifyRoute)
+        handler.postDelayed(verifyRoute, VERIFY_DELAY_MS)
+        Log.d(TAG, "Route verification queued: " + reason)
+    }
+
+    private val verifyRoute = Runnable {
+        if (routeActive && !pausedForRecording) logAudioState("delayed verification")
+    }
+
+    private fun describeDevice(device: AudioDeviceInfo): String =
+        "type=" + device.type + ",id=" + device.id + ",name=" + device.productName
+
+    @Suppress("NewApi")
+    private fun logAudioState(reason: String) {
+        val communication = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            audio.communicationDevice?.let { describeDevice(it) } ?: "none"
+        else "legacy speakerphoneOn=" + audio.isSpeakerphoneOn
+        val mediaTargets = if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                audio.getAudioDevicesForAttributes(
+                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+                ).joinToString { describeDevice(it) }.ifEmpty { "none" }
+            } catch (e: Exception) {
+                "query failed: " + e.javaClass.simpleName + ": " + e.message
+            }
+        } else "API 33+ media route query unavailable"
+        Log.i(TAG, "ROUTE_DIAG " + reason + " active=" + routeActive +
+            " mode=" + audio.mode + " communication=[" + communication +
+            "] mediaTargets=[" + mediaTargets + "]")
     }
 
     private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -251,6 +296,7 @@ class AudioRouteService : Service() {
         private const val KEY_ROUTE_ACTIVE = "route_active"
         private const val KEY_WAKE_LOCK_ENABLED = "wake_lock_enabled"
         private const val ROUTE_REPAIR_DELAY_MS = 350L
+        private const val VERIFY_DELAY_MS = 700L
         private const val NOTIFICATION_ID = 1
         const val CHANNEL = "earpiece_route"
         const val ACTION_STOP = "xyz.exoticnodes.earpiece.STOP"
