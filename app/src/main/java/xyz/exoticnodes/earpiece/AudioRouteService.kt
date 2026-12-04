@@ -47,6 +47,7 @@ class AudioRouteService : Service() {
             val writerAlive = keepAliveThread?.isAlive == true
             if (!trackPlaying || !writerAlive) {
                 Log.w(TAG, "Keepalive unhealthy: trackPlaying=$trackPlaying writerAlive=$writerAlive; restarting")
+                DiagnosticLog.add("KEEPALIVE_UNHEALTHY trackPlaying=" + trackPlaying + " writerAlive=" + writerAlive)
                 startCommunicationKeepAlive()
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -61,12 +62,19 @@ class AudioRouteService : Service() {
     }
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = scheduleRouteRepair("outputs added")
-        override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) = scheduleRouteRepair("outputs removed")
+        override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) {
+            DiagnosticLog.add("DEVICE_ADDED " + addedDevices.joinToString { describeDevice(it) })
+            scheduleRouteRepair("outputs added")
+        }
+        override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) {
+            DiagnosticLog.add("DEVICE_REMOVED " + removedDevices.joinToString { describeDevice(it) })
+            scheduleRouteRepair("outputs removed")
+        }
     }
 
     private val modeListener = AudioManager.OnModeChangedListener { mode ->
         Log.i(TAG, "Audio mode changed: $mode")
+        DiagnosticLog.add("MODE_CHANGED mode=" + mode)
         scheduleVerification("mode changed")
         // Another app or the system took audio-mode ownership. Repair only
         // when the mode falls back to NORMAL; never steal an active phone or
@@ -80,6 +88,7 @@ class AudioRouteService : Service() {
     private val communicationDeviceListener =
         AudioManager.OnCommunicationDeviceChangedListener { device ->
             Log.i(TAG, "Communication device changed: ${device?.type ?: "none"}")
+            DiagnosticLog.add("COMMUNICATION_DEVICE_CHANGED " + (device?.let { describeDevice(it) } ?: "none"))
             scheduleVerification("communication device changed")
             if (routeActive && !pausedForRecording &&
                 audio.mode == AudioManager.MODE_IN_COMMUNICATION &&
@@ -178,6 +187,7 @@ class AudioRouteService : Service() {
                 if (current?.id != earpiece.id) {
                     val accepted = audio.setCommunicationDevice(earpiece)
                     Log.i(TAG, "Earpiece route request accepted=$accepted id=${earpiece.id}")
+                    DiagnosticLog.add("SET_COMMUNICATION_DEVICE accepted=" + accepted + " target=" + describeDevice(earpiece))
                     if (!accepted) Log.e(TAG, "Android rejected earpiece route request")
                 }
             } else if (audio.isSpeakerphoneOn) {
@@ -198,6 +208,7 @@ class AudioRouteService : Service() {
     private fun pauseForVoiceRecording() {
         if (!routeActive || pausedForRecording) return
         pausedForRecording = true
+        DiagnosticLog.add("PAUSE_FOR_RECORDING")
         handler.removeCallbacks(repairRoute)
         handler.removeCallbacks(keepAliveWatchdog)
         stopCommunicationKeepAlive()
@@ -214,6 +225,7 @@ class AudioRouteService : Service() {
         if (!prefs().getBoolean(KEY_ROUTE_ACTIVE, false)) return
         pausedForRecording = false
         routeActive = true
+        DiagnosticLog.add("RESUME_ROUTE")
         applyRoute()
     }
 
@@ -278,9 +290,36 @@ class AudioRouteService : Service() {
                 "query failed: " + e.javaClass.simpleName + ": " + e.message
             }
         } else "API 33+ media route query unavailable"
-        Log.i(TAG, "ROUTE_DIAG " + reason + " active=" + routeActive +
-            " mode=" + audio.mode + " communication=[" + communication +
-            "] mediaTargets=[" + mediaTargets + "]")
+        val availableCommunication = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audio.availableCommunicationDevices.joinToString { describeDevice(it) }.ifEmpty { "none" }
+        } else "API 31+ unavailable"
+        val connectedOutputs = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .joinToString { describeDevice(it) }.ifEmpty { "none" }
+        @Suppress("DEPRECATION")
+        fun streamState(stream: Int): String = try {
+            "volume=" + audio.getStreamVolume(stream) + "/" + audio.getStreamMaxVolume(stream) +
+                ",muted=" + audio.isStreamMute(stream)
+        } catch (e: Exception) {
+            "queryFailed=" + e.javaClass.simpleName
+        }
+        val track = keepAliveTrack
+        val underruns = if (Build.VERSION.SDK_INT >= 24) {
+            try { track?.underrunCount ?: -1 } catch (_: Exception) { -1 }
+        } else -1
+        val keepAlive = "trackState=" + (track?.state ?: -1) +
+            ",playState=" + (track?.playState ?: -1) +
+            ",underruns=" + underruns +
+            ",writerAlive=" + (keepAliveThread?.isAlive == true)
+        val diagnostic = "ROUTE_DIAG reason=" + reason +
+            " active=" + routeActive + " pausedForRecording=" + pausedForRecording +
+            " applyingRoute=" + applyingRoute + " mode=" + audio.mode +
+            " communication=[" + communication + "] availableCommunication=[" +
+            availableCommunication + "] mediaTargets=[" + mediaTargets +
+            "] connectedOutputs=[" + connectedOutputs + "] music=[" +
+            streamState(AudioManager.STREAM_MUSIC) + "] voiceCall=[" +
+            streamState(AudioManager.STREAM_VOICE_CALL) + "] keepAlive=[" + keepAlive + "]"
+        Log.i(TAG, diagnostic)
+        DiagnosticLog.add(diagnostic)
     }
 
     /**
@@ -343,6 +382,7 @@ class AudioRouteService : Service() {
                     val written = track.write(silence, 0, silence.size, AudioTrack.WRITE_BLOCKING)
                     if (written < 0) {
                         Log.e(TAG, "Communication keepalive write failed: $written")
+                        DiagnosticLog.add("KEEPALIVE_WRITE_FAILED result=" + written)
                         break
                     }
                 }
@@ -350,6 +390,7 @@ class AudioRouteService : Service() {
             keepAliveThread = worker
             worker.start()
             Log.i(TAG, "Silent VOICE_COMMUNICATION playback keepalive started")
+            DiagnosticLog.add("KEEPALIVE_STARTED trackState=" + track.state + " playState=" + track.playState)
         } catch (error: Exception) {
             Log.e(TAG, "Could not start communication keepalive", error)
             stopCommunicationKeepAlive()
