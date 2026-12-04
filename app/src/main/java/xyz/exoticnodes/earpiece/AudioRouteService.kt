@@ -8,9 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.os.PowerManager
 
 class AudioRouteService : Service() {
@@ -21,14 +19,6 @@ class AudioRouteService : Service() {
     private var originalSpeakerphone = false
     private var capturedOriginalRoute = false
 
-    private val handler = Handler(Looper.getMainLooper())
-    private val routeCheck = object : Runnable {
-        override fun run() {
-            if (!pausedForRecording) applyRoute()
-            handler.postDelayed(this, ROUTE_RECHECK_MS)
-        }
-    }
-
     override fun onCreate() {
         super.onCreate()
         audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -37,7 +27,6 @@ class AudioRouteService : Service() {
             NotificationChannel(CHANNEL, "Earpiece routing", NotificationManager.IMPORTANCE_LOW)
         )
         startForeground(NOTIFICATION_ID, buildNotification())
-        handler.postDelayed(routeCheck, ROUTE_RECHECK_MS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -65,9 +54,8 @@ class AudioRouteService : Service() {
             originalSpeakerphone = audio.isSpeakerphoneOn
             capturedOriginalRoute = true
         }
-        // Other apps and parts of Android can reset the global audio mode.
-        // Reasserting it while this foreground service is active prevents
-        // short-lived routing from silently dropping.
+        // Apply only on explicit start/resume. Do not continuously fight
+        // Android or other apps for global audio-mode ownership.
         if (audio.mode != AudioManager.MODE_IN_COMMUNICATION) {
             audio.mode = AudioManager.MODE_IN_COMMUNICATION
         }
@@ -83,15 +71,13 @@ class AudioRouteService : Service() {
     }
 
     private fun resumeRoute() {
-        // Treat RESUME as an explicit recovery command even if service state
-        // was recreated while accessibility still believed recording was active.
+        if (!pausedForRecording) return
         pausedForRecording = false
         applyRoute()
     }
 
     @Suppress("DEPRECATION")
     private fun releaseRoute() {
-        handler.removeCallbacks(routeCheck)
         if (capturedOriginalRoute) {
             audio.isSpeakerphoneOn = originalSpeakerphone
             audio.mode = originalMode
@@ -100,6 +86,7 @@ class AudioRouteService : Service() {
             audio.isSpeakerphoneOn = false
             audio.mode = AudioManager.MODE_NORMAL
         }
+        pausedForRecording = false
         releaseWakeLock()
     }
 
@@ -142,7 +129,6 @@ class AudioRouteService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        private const val ROUTE_RECHECK_MS = 1500L
         private const val NOTIFICATION_ID = 1
         const val CHANNEL = "earpiece_route"
         const val ACTION_STOP = "xyz.exoticnodes.earpiece.STOP"
