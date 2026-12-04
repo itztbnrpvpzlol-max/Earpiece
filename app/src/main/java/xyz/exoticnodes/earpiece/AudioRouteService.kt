@@ -174,6 +174,7 @@ class AudioRouteService : Service() {
         if (pausedForRecording) return
         pausedForRecording = true
         handler.removeCallbacks(repairRoute)
+        stopCommunicationKeepAlive()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audio.clearCommunicationDevice()
         }
@@ -192,9 +193,6 @@ class AudioRouteService : Service() {
     private fun releaseRoute() {
         routeActive = false
         handler.removeCallbacksAndMessages(null)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            audio.clearCommunicationDevice()
-        }
         stopCommunicationKeepAlive()
         if (capturedOriginalRoute) {
             // Do not overwrite a call or another app's newer audio-mode request.
