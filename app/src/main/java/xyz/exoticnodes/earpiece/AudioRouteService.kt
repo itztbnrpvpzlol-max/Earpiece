@@ -39,7 +39,10 @@ class AudioRouteService : Service() {
             }
             ACTION_RECORDING -> pauseForVoiceRecording()
             ACTION_RESUME -> resumeRoute()
-            ACTION_WAKE_ON -> acquireWakeLock()
+            ACTION_WAKE_ON -> {
+                acquireWakeLock()
+                applyRoute()
+            }
             ACTION_WAKE_OFF -> releaseWakeLock()
             else -> applyRoute()
         }
