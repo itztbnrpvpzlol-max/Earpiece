@@ -7,14 +7,16 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
-import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.util.Log
 
 class AudioRouteService : Service() {
@@ -26,6 +28,9 @@ class AudioRouteService : Service() {
     private var capturedOriginalRoute = false
     private var routeActive = false
     private var applyingRoute = false
+    private var deviceCallbackRegistered = false
+    private var keepAliveTrack: AudioTrack? = null
+    private var keepAliveThread: Thread? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val repairRoute = Runnable {
@@ -33,8 +38,8 @@ class AudioRouteService : Service() {
     }
 
     private val audioDeviceCallback = object : AudioManager.AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = scheduleVerification("outputs added")
-        override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) = scheduleVerification("outputs removed")
+        override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = scheduleRouteRepair("outputs added")
+        override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) = scheduleRouteRepair("outputs removed")
     }
 
     private val modeListener = AudioManager.OnModeChangedListener { mode ->
@@ -57,8 +62,7 @@ class AudioRouteService : Service() {
                 audio.mode == AudioManager.MODE_IN_COMMUNICATION &&
                 device?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
             ) {
-                handler.removeCallbacks(repairRoute)
-                handler.postDelayed(repairRoute, ROUTE_REPAIR_DELAY_MS)
+                scheduleRouteRepair("communication output changed")
             }
         }
 
@@ -71,6 +75,7 @@ class AudioRouteService : Service() {
         )
         startForeground(NOTIFICATION_ID, buildNotification())
         audio.registerAudioDeviceCallback(audioDeviceCallback, handler)
+        deviceCallbackRegistered = true
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audio.addOnModeChangedListener(mainExecutor, modeListener)
@@ -155,6 +160,7 @@ class AudioRouteService : Service() {
             } else if (audio.isSpeakerphoneOn) {
                 audio.isSpeakerphoneOn = false
             }
+            startCommunicationKeepAlive()
             scheduleVerification("route applied")
         } catch (error: Exception) {
             Log.e(TAG, "Failed to apply earpiece route", error)
@@ -186,20 +192,30 @@ class AudioRouteService : Service() {
     private fun releaseRoute() {
         routeActive = false
         handler.removeCallbacksAndMessages(null)
-        audio.unregisterAudioDeviceCallback(audioDeviceCallback)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audio.clearCommunicationDevice()
         }
+        stopCommunicationKeepAlive()
         if (capturedOriginalRoute) {
-            audio.isSpeakerphoneOn = originalSpeakerphone
-            audio.mode = originalMode
+            // Do not overwrite a call or another app's newer audio-mode request.
+            if (audio.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audio.clearCommunicationDevice()
+                }
+                audio.isSpeakerphoneOn = originalSpeakerphone
+                audio.mode = originalMode
+            }
             capturedOriginalRoute = false
-        } else {
-            audio.isSpeakerphoneOn = false
-            audio.mode = AudioManager.MODE_NORMAL
         }
         pausedForRecording = false
         releaseWakeLock()
+    }
+
+    private fun scheduleRouteRepair(reason: String) {
+        if (!routeActive || pausedForRecording) return
+        handler.removeCallbacks(repairRoute)
+        handler.postDelayed(repairRoute, ROUTE_REPAIR_DELAY_MS)
+        Log.d(TAG, "Route repair queued: " + reason)
     }
 
     private fun scheduleVerification(reason: String) {
@@ -209,7 +225,13 @@ class AudioRouteService : Service() {
     }
 
     private val verifyRoute = Runnable {
-        if (routeActive && !pausedForRecording) logAudioState("delayed verification")
+        if (routeActive && !pausedForRecording) {
+            logAudioState("delayed verification")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val selected = audio.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                if (!selected) scheduleRouteRepair("verification found non-earpiece communication route")
+            }
+        }
     }
 
     private fun describeDevice(device: AudioDeviceInfo): String =
@@ -232,6 +254,94 @@ class AudioRouteService : Service() {
         Log.i(TAG, "ROUTE_DIAG " + reason + " active=" + routeActive +
             " mode=" + audio.mode + " communication=[" + communication +
             "] mediaTargets=[" + mediaTargets + "]")
+    }
+
+    /**
+     * Android 15 only keeps an ordinary MODE_IN_COMMUNICATION requester active
+     * while that UID has VOICE_COMMUNICATION playback or recording. Keep a
+     * zero-sample AudioTrack alive (no microphone, no audible signal) so the
+     * communication route does not immediately lose mode ownership.
+     */
+    private fun startCommunicationKeepAlive() {
+        if (keepAliveTrack?.state == AudioTrack.STATE_INITIALIZED &&
+            keepAliveTrack?.playState == AudioTrack.PLAYSTATE_PLAYING
+        ) return
+
+        stopCommunicationKeepAlive()
+        val sampleRate = 8000
+        val minBuffer = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuffer <= 0) {
+            Log.e(TAG, "Cannot create communication keepalive: min buffer=$minBuffer")
+            return
+        }
+
+        try {
+            val attributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val format = AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build()
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(attributes)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(maxOf(minBuffer, 640))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                Log.e(TAG, "Communication keepalive AudioTrack failed to initialize")
+                track.release()
+                return
+            }
+
+            track.setVolume(0f)
+            track.play()
+            keepAliveTrack = track
+            val worker = Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                val silence = ByteArray(320)
+                while (!Thread.currentThread().isInterrupted &&
+                    keepAliveTrack === track &&
+                    track.playState == AudioTrack.PLAYSTATE_PLAYING
+                ) {
+                    val written = track.write(silence, 0, silence.size, AudioTrack.WRITE_BLOCKING)
+                    if (written < 0) {
+                        Log.e(TAG, "Communication keepalive write failed: $written")
+                        break
+                    }
+                }
+            }, "Earpiece-Comm-Keepalive")
+            keepAliveThread = worker
+            worker.start()
+            Log.i(TAG, "Silent VOICE_COMMUNICATION playback keepalive started")
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not start communication keepalive", error)
+            stopCommunicationKeepAlive()
+        }
+    }
+
+    private fun stopCommunicationKeepAlive() {
+        val worker = keepAliveThread
+        keepAliveThread = null
+        worker?.interrupt()
+        val track = keepAliveTrack
+        keepAliveTrack = null
+        if (track != null) {
+            try {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
+            } catch (error: Exception) {
+                Log.w(TAG, "Keepalive stop failed", error)
+            }
+            track.release()
+        }
     }
 
     private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -282,6 +392,10 @@ class AudioRouteService : Service() {
 
     override fun onDestroy() {
         releaseRoute()
+        if (deviceCallbackRegistered) {
+            audio.unregisterAudioDeviceCallback(audioDeviceCallback)
+            deviceCallbackRegistered = false
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audio.removeOnModeChangedListener(modeListener)
             audio.removeOnCommunicationDeviceChangedListener(communicationDeviceListener)
