@@ -65,8 +65,8 @@ class AudioRouteService : Service() {
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) {
             DiagnosticLog.add("DEVICE_ADDED " + addedDevices.joinToString { describeDevice(it) })
-            if (hasExternalAudioOutput()) suspendForExternalAudio()
-            else scheduleRouteRepair("outputs added")
+            if (routeActive && !pausedForRecording && hasExternalAudioOutput()) suspendForExternalAudio()
+            else if (routeActive && !pausedForRecording) scheduleRouteRepair("outputs added")
         }
         override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) {
             DiagnosticLog.add("DEVICE_REMOVED " + removedDevices.joinToString { describeDevice(it) })
@@ -308,7 +308,7 @@ class AudioRouteService : Service() {
 
     @Suppress("DEPRECATION")
     private fun suspendForExternalAudio() {
-        if (suspendedForExternalAudio) return
+        if (!routeActive || suspendedForExternalAudio) return
         suspendedForExternalAudio = true
         DiagnosticLog.add("ROUTING_SUSPENDED_EXTERNAL_AUDIO")
         handler.removeCallbacks(repairRoute)
