@@ -105,14 +105,15 @@ class WhatsAppRecordingAccessibility : AccessibilityService() {
         // Include common WhatsApp variants and localized/alternate control
         // wording. Do not use a bare timer or microphone icon as a signal:
         // those can also be present during voice-message playback.
+        // Keep this list deliberately strict. Generic phrases such as
+        // "recording audio" or "stop recording" can appear in message rows,
+        // playback accessibility descriptions, or other WhatsApp UI and
+        // incorrectly mute foreground voice-message playback.
         val recordingSignals = listOf(
             "slide to cancel",
             "swipe to cancel",
             "release to send",
             "recording voice message",
-            "recording audio",
-            "stop recording",
-            "tap to stop recording",
             "slide up to lock"
         )
         return recordingSignals.any(text::contains)
