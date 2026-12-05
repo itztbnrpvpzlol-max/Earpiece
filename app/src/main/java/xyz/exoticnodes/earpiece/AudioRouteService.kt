@@ -30,6 +30,7 @@ class AudioRouteService : Service() {
     private var routeActive = false
     private var applyingRoute = false
     private var deviceCallbackRegistered = false
+    private var suspendedForExternalAudio = false
     private var keepAliveTrack: AudioTrack? = null
     private var keepAliveThread: Thread? = null
 
@@ -42,7 +43,7 @@ class AudioRouteService : Service() {
     // requester can become inactive even though a superficial state check passes.
     private val keepAliveWatchdog = object : Runnable {
         override fun run() {
-            if (!routeActive || pausedForRecording) return
+            if (!routeActive || pausedForRecording || hasExternalAudioOutput()) return
             val trackPlaying = keepAliveTrack?.playState == AudioTrack.PLAYSTATE_PLAYING
             val writerAlive = keepAliveThread?.isAlive == true
             if (!trackPlaying || !writerAlive) {
@@ -64,11 +65,18 @@ class AudioRouteService : Service() {
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) {
             DiagnosticLog.add("DEVICE_ADDED " + addedDevices.joinToString { describeDevice(it) })
-            scheduleRouteRepair("outputs added")
+            if (hasExternalAudioOutput()) suspendForExternalAudio()
+            else scheduleRouteRepair("outputs added")
         }
         override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) {
             DiagnosticLog.add("DEVICE_REMOVED " + removedDevices.joinToString { describeDevice(it) })
-            scheduleRouteRepair("outputs removed")
+            handler.postDelayed({
+                if (routeActive && !pausedForRecording && !hasExternalAudioOutput()) {
+                    suspendedForExternalAudio = false
+                    DiagnosticLog.add("EXTERNAL_AUDIO_DISCONNECTED_RESTORING_EARPIECE")
+                    applyRoute()
+                }
+            }, DEVICE_SETTLE_DELAY_MS)
         }
     }
 
@@ -79,7 +87,7 @@ class AudioRouteService : Service() {
         // Another app or the system took audio-mode ownership. Repair only
         // when the mode falls back to NORMAL; never steal an active phone or
         // VoIP call from its owning application.
-        if (routeActive && !pausedForRecording && mode == AudioManager.MODE_NORMAL) {
+        if (routeActive && !pausedForRecording && !hasExternalAudioOutput() && mode == AudioManager.MODE_NORMAL) {
             handler.removeCallbacks(repairRoute)
             handler.postDelayed(repairRoute, ROUTE_REPAIR_DELAY_MS)
         }
@@ -90,7 +98,7 @@ class AudioRouteService : Service() {
             Log.i(TAG, "Communication device changed: ${device?.type ?: "none"}")
             DiagnosticLog.add("COMMUNICATION_DEVICE_CHANGED " + (device?.let { describeDevice(it) } ?: "none"))
             scheduleVerification("communication device changed")
-            if (routeActive && !pausedForRecording &&
+            if (routeActive && !pausedForRecording && !hasExternalAudioOutput() &&
                 audio.mode == AudioManager.MODE_IN_COMMUNICATION &&
                 device?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
             ) {
@@ -162,6 +170,11 @@ class AudioRouteService : Service() {
     @Suppress("DEPRECATION")
     private fun applyRoute() {
         if (!routeActive || pausedForRecording || applyingRoute) return
+        if (hasExternalAudioOutput()) {
+            suspendForExternalAudio()
+            return
+        }
+        suspendedForExternalAudio = false
         applyingRoute = true
         try {
             if (!capturedOriginalRoute) {
@@ -264,13 +277,54 @@ class AudioRouteService : Service() {
     }
 
     private val verifyRoute = Runnable {
-        if (routeActive && !pausedForRecording) {
+        if (routeActive && !pausedForRecording && !hasExternalAudioOutput()) {
             logAudioState("delayed verification")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val selected = audio.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
                 if (!selected) scheduleRouteRepair("verification found non-earpiece communication route")
             }
         }
+    }
+
+    /**
+     * Never claim the communication route while a physical/Bluetooth output is
+     * connected. This check is made both on device callbacks and immediately
+     * before every route application to close callback timing races.
+     */
+    private fun hasExternalAudioOutput(): Boolean {
+        val externalTypes = setOf(
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_USB_DEVICE,
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER,
+            AudioDeviceInfo.TYPE_BLE_BROADCAST
+        )
+        return audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in externalTypes }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun suspendForExternalAudio() {
+        if (suspendedForExternalAudio) return
+        suspendedForExternalAudio = true
+        DiagnosticLog.add("ROUTING_SUSPENDED_EXTERNAL_AUDIO")
+        handler.removeCallbacks(repairRoute)
+        handler.removeCallbacks(keepAliveWatchdog)
+        stopCommunicationKeepAlive()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audio.clearCommunicationDevice()
+        }
+        // Restore only the mode this service requested; don't overwrite a call
+        // or another app's mode ownership.
+        if (capturedOriginalRoute && audio.mode == AudioManager.MODE_IN_COMMUNICATION) {
+            audio.isSpeakerphoneOn = originalSpeakerphone
+            audio.mode = originalMode
+        }
+        capturedOriginalRoute = false
+        logAudioState("suspended for external audio")
     }
 
     private fun describeDevice(device: AudioDeviceInfo): String =
@@ -486,6 +540,7 @@ class AudioRouteService : Service() {
         private const val ROUTE_REPAIR_DELAY_MS = 350L
         private const val VERIFY_DELAY_MS = 700L
         private const val KEEPALIVE_WATCHDOG_MS = 1500L
+        private const val DEVICE_SETTLE_DELAY_MS = 500L
         private const val NOTIFICATION_ID = 1
         const val CHANNEL = "earpiece_route"
         const val ACTION_STOP = "xyz.exoticnodes.earpiece.STOP"
